@@ -1,0 +1,31 @@
+[project]
+name = "ivt"
+version = "0.1.0"
+description = "Replication of Xing, Zhang, Zhao (2010) JFQA — Option volatility smirk and future equity returns"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # Core data stack
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "pyarrow>=15.0",
+    "scipy>=1.11",
+    # Storage / query
+    "duckdb>=0.10",
+    # HTTP (VIX fetch)
+    "requests>=2.31",
+    "openpyxl>=3.1",
+    # Statistics
+    "statsmodels>=0.14",
+    # ML (Phase 3)
+    "scikit-learn>=1.4",
+    "lightgbm>=4.1",
+    # WRDS fetch (Phase 0)
+    "wrds>=3.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ipykernel",
+    "jupyter",
+]

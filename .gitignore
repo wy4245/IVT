@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.claude/
+backups/
+*.parquet
+*.tmp
+*.log
+*.csv.tmp
+*.xlsx.tmp
+
+# 프로젝트 루트의 외장 SSD 임시 mirror (D:/IVT_cache/raw 가 운영 정본)
+raw/
+
+# 데이터 fetch 산출물, 중간 캐시, 분석 결과물
+data/raw/
+data/result/
+data/reference/
