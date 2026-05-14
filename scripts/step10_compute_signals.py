@@ -31,6 +31,8 @@ import logging
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR
 from configs.periods import START_YEAR, END_YEAR
@@ -58,6 +60,30 @@ resid_window: int = args.resid_window
 
 
 # ── 보조 로드 함수 ────────────────────────────────────────────────────────────
+
+def write_multiindex_parquet(df: pd.DataFrame, path: Path) -> None:
+    """
+    MultiIndex DataFrame을 pandas reset_index() 없이 Parquet으로 저장.
+
+    signals_df 규모에서는 reset_index()가 내부 block consolidation을 유발해
+    수 GiB의 임시 float 배열을 추가로 만들 수 있다.
+    """
+    if not isinstance(df.index, pd.MultiIndex) or df.index.names != ["permno", "date"]:
+        df.to_parquet(path, index=False)
+        return
+
+    arrays: list[pa.Array] = [
+        pa.array(df.index.get_level_values("permno").to_numpy(copy=False), from_pandas=True),
+        pa.array(df.index.get_level_values("date").to_numpy(copy=False), from_pandas=True),
+    ]
+    names = ["permno", "date"]
+
+    for col in df.columns:
+        arrays.append(pa.array(df[col].to_numpy(copy=False), from_pandas=True))
+        names.append(str(col))
+
+    table = pa.Table.from_arrays(arrays, names=names)
+    pq.write_table(table, path)
 
 def load_vix() -> pd.DataFrame:
     for p in [CACHE_DIR / "vix.parquet", RAW_DIR / "vix.parquet"]:
@@ -172,12 +198,7 @@ def main() -> None:
     if not _skip_pcr:
         try:
             opts_raw = loader.load_options_for_controls_daily(start_year, end_year)
-            # cp_flag, volume 형식으로 변환
-            put_df  = opts_raw[["permno", "date", "put_vol"]].copy().rename(columns={"put_vol": "volume"})
-            put_df["cp_flag"]  = "P"
-            call_df = opts_raw[["permno", "date", "call_vol"]].copy().rename(columns={"call_vol": "volume"})
-            call_df["cp_flag"] = "C"
-            options_df = pd.concat([put_df, call_df], ignore_index=True)
+            options_df = opts_raw[["permno", "date", "put_vol", "call_vol"]].copy()
             logger.info(f"옵션 일별 로드: {len(options_df):,} rows (PCR용)")
         except Exception as exc:
             logger.warning(f"옵션 데이터 로드 실패: {exc}. PCR 건너뜀.")
@@ -215,7 +236,7 @@ def main() -> None:
     # 전체 시그널 저장
     all_sig_path = signals_dir / "all_signals.parquet"
     tmp_all = signals_dir / "all_signals.parquet.tmp"
-    signals_df.reset_index().to_parquet(tmp_all, index=False)
+    write_multiindex_parquet(signals_df, tmp_all)
     tmp_all.replace(all_sig_path)
     logger.info(f"전체 시그널 저장: {all_sig_path}")
 
@@ -232,17 +253,14 @@ def main() -> None:
     eval_start = pd.Timestamp("2010-01-01")
 
     # signals_df를 dict로 변환 (각 컬럼 → 개별 DataFrame)
-    signals_dict: dict[str, pd.DataFrame] = {}
-    for col in signals_df.columns:
-        signals_dict[col] = signals_df[[col]]
-
     # 2010년 이후 필터링
+    date_index = pd.to_datetime(signals_df.index.get_level_values("date"))
+    eval_mask = date_index >= eval_start
     signals_dict_eval: dict[str, pd.DataFrame] = {}
-    for col, df in signals_dict.items():
-        df_reset = df.reset_index()
-        df_reset = df_reset[pd.to_datetime(df_reset["date"]) >= eval_start]
-        if not df_reset.empty:
-            signals_dict_eval[col] = df_reset.set_index(["permno", "date"])[[col]]
+    for col in signals_df.columns:
+        df_eval = signals_df.loc[eval_mask, [col]]
+        if not df_eval.empty:
+            signals_dict_eval[col] = df_eval
 
     weekly_ret_eval = weekly_ret[pd.to_datetime(weekly_ret["date"]) >= eval_start]
 
@@ -285,7 +303,7 @@ def main() -> None:
     # step11은 이 파일을 로드하여 앙상블 학습에 사용
     val_path = signals_dir / "validated_signals.parquet"
     tmp_val  = signals_dir / "validated_signals.parquet.tmp"
-    signals_df.reset_index().to_parquet(tmp_val, index=False)
+    write_multiindex_parquet(signals_df, tmp_val)
     tmp_val.replace(val_path)
     logger.info(
         f"전체 시그널 저장 (validated=all): {val_path} "

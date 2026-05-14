@@ -18,6 +18,7 @@ VS 주의사항 (plan.md):
 """
 from __future__ import annotations
 
+import gc
 import logging
 from typing import Optional
 
@@ -44,6 +45,23 @@ def _prep(df: pd.DataFrame, skew_col: str) -> pd.DataFrame:
     out["date"] = pd.to_datetime(out["date"])
     out = out.sort_values(["permno", "date"])
     return out
+
+
+def _append_aligned_columns(
+    left: pd.DataFrame,
+    right: pd.DataFrame,
+    columns: list[str],
+) -> pd.DataFrame:
+    """
+    right의 일부 컬럼을 left.index에 맞춰 한 컬럼씩 추가.
+
+    pandas.DataFrame.join은 큰 float block 전체를 consolidate하면서 left의 모든
+    컬럼을 다시 복사할 수 있다. signal panel처럼 wide/long인 DataFrame에서는
+    새 컬럼 하나 크기만큼만 reindex해서 붙이는 편이 훨씬 안정적이다.
+    """
+    for col in columns:
+        left[col] = right[col].reindex(left.index).to_numpy(copy=False)
+    return left
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -416,19 +434,25 @@ def compute_pcr(
                    PCR_resid_base [있으면], PCR_resid_VW [있으면]
     diagnostics  : dict — resid_base_n_valid, resid_vw_n_valid
     """
-    df = options_df.copy()
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values(["permno", "date"])
+    if {"put_vol", "call_vol"}.issubset(options_df.columns):
+        daily = options_df[["permno", "date", "put_vol", "call_vol"]].copy()
+        daily["date"] = pd.to_datetime(daily["date"])
+        daily = daily.sort_values(["permno", "date"])
+    else:
+        df = options_df[["permno", "date", "cp_flag", "volume"]].copy()
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.sort_values(["permno", "date"])
 
-    # 일별 put/call 집계
-    daily = df.groupby(["permno", "date", "cp_flag"])["volume"].sum().unstack(fill_value=0)
-    daily.columns.name = None
-    if "P" not in daily.columns or "C" not in daily.columns:
-        logger.warning("cp_flag에 P 또는 C 없음. PCR 계산 불가.")
-        empty = pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["permno", "date"]))
-        return empty, {}
+        # 일별 put/call 집계
+        daily = df.groupby(["permno", "date", "cp_flag"])["volume"].sum().unstack(fill_value=0)
+        daily.columns.name = None
+        if "P" not in daily.columns or "C" not in daily.columns:
+            logger.warning("cp_flag에 P 또는 C 없음. PCR 계산 불가.")
+            empty = pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["permno", "date"]))
+            return empty, {}
 
-    daily = daily.reset_index().rename(columns={"P": "put_vol", "C": "call_vol"})
+        daily = daily.reset_index().rename(columns={"P": "put_vol", "C": "call_vol"})
+
     daily["pcr_raw"] = np.where(daily["call_vol"] > 0, daily["put_vol"] / daily["call_vol"], np.nan)
 
     # EWMA PCR
@@ -442,16 +466,21 @@ def compute_pcr(
     out = daily.set_index(["permno", "date"])[["PCR_5d", "PCR_21d"]]
     diagnostics: dict = {}
 
+    need_base = zs_base_df is not None and "ZS_base_252" in zs_base_df.columns
+    need_vw = zs_vw_df is not None and "ZS_VW_252" in zs_vw_df.columns
+    pcr_norm_df: pd.DataFrame | None = None
+    if need_base or need_vw:
+        shifted = daily.groupby("permno")["PCR_21d"].shift(1)
+        roll = shifted.groupby(daily["permno"]).rolling(252, min_periods=63)
+        daily["PCR_norm"] = (daily["PCR_21d"] - roll.mean().reset_index(level=0, drop=True)) / (
+            roll.std().reset_index(level=0, drop=True)
+        )
+        pcr_norm_df = daily.set_index(["permno", "date"])[["PCR_norm"]]
+
     # ── Residualization (base) ─────────────────────────────────────────────
     if zs_base_df is not None:
         zs_col_b = "ZS_base_252"
-        if zs_col_b in zs_base_df.columns:
-            pcr_norm = daily.copy()
-            pcr_norm["PCR_norm"] = daily.groupby("permno")["PCR_21d"].transform(
-                lambda x: (x - x.shift(1).rolling(252, min_periods=63).mean())
-                / x.shift(1).rolling(252, min_periods=63).std()
-            )
-            pcr_norm_df = pcr_norm.set_index(["permno", "date"])[["PCR_norm"]]
+        if zs_col_b in zs_base_df.columns and pcr_norm_df is not None:
             resid_b = residualize_against_zs252(
                 pcr_norm_df, "PCR_norm", zs_base_df, zs_col=zs_col_b, window=resid_window
             )
@@ -464,15 +493,9 @@ def compute_pcr(
     # ── Residualization (VW) ──────────────────────────────────────────────
     if zs_vw_df is not None:
         zs_col_v = "ZS_VW_252"
-        if zs_col_v in zs_vw_df.columns:
-            pcr_norm_vw = daily.copy()
-            pcr_norm_vw["PCR_norm"] = daily.groupby("permno")["PCR_21d"].transform(
-                lambda x: (x - x.shift(1).rolling(252, min_periods=63).mean())
-                / x.shift(1).rolling(252, min_periods=63).std()
-            )
-            pcr_norm_vw_df = pcr_norm_vw.set_index(["permno", "date"])[["PCR_norm"]]
+        if zs_col_v in zs_vw_df.columns and pcr_norm_df is not None:
             resid_v = residualize_against_zs252(
-                pcr_norm_vw_df, "PCR_norm", zs_vw_df, zs_col=zs_col_v, window=resid_window
+                pcr_norm_df, "PCR_norm", zs_vw_df, zs_col=zs_col_v, window=resid_window
             )
             resid_v = resid_v.rename(columns={"PCR_norm_resid": "PCR_resid_VW"})
             out = out.join(resid_v, how="left")
@@ -515,7 +538,15 @@ def compute_iv_rv_spread(
     sk = skew_df[["permno", "date", "iv_call"]].rename(columns={"iv_call": "IV_ATM"}).copy()
     sk["date"] = pd.to_datetime(sk["date"])
 
-    cr = crsp_df.copy()
+    cr_cols = ["permno", "date"]
+    if "ret" in crsp_df.columns:
+        cr_cols.append("ret")
+    elif "prc_abs" in crsp_df.columns:
+        cr_cols.append("prc_abs")
+    else:
+        raise ValueError("crsp_df에 ret 또는 prc_abs 컬럼 필요.")
+
+    cr = crsp_df[cr_cols].copy()
     cr["date"] = pd.to_datetime(cr["date"])
     cr = cr.sort_values(["permno", "date"])
 
@@ -672,37 +703,48 @@ def compute_all_signals(
         vs_vw = compute_vs_base_series(df, vix_df, skew_col="skew_vw", out_col="vs_vw")
         df = df.merge(vs_vw[["permno", "date", "vs_vw"]], on=["permno", "date"], how="left")
 
-    all_parts: list[pd.DataFrame] = []
+    signals_df: pd.DataFrame | None = None
+
+    def append_part(part: pd.DataFrame) -> None:
+        nonlocal signals_df
+        if part.empty:
+            return
+        if signals_df is None:
+            signals_df = part
+        else:
+            _append_aligned_columns(signals_df, part, part.columns.tolist())
 
     # ① SKEW_base → prefix 'base'
     if "skew_base" in df.columns:
         p1 = compute_all_variants_for_base(df, "skew_base", "base")
-        if not p1.empty:
-            all_parts.append(p1)
+        append_part(p1)
+        del p1
+        gc.collect()
 
     # ② SKEW_VW → prefix 'VW'
     if "skew_vw" in df.columns:
         p2 = compute_all_variants_for_base(df, "skew_vw", "VW")
-        if not p2.empty:
-            all_parts.append(p2)
+        append_part(p2)
+        del p2
+        gc.collect()
 
     # ③ VS_base → prefix 'VSb'
     if "vs_base" in df.columns:
         p3 = compute_all_variants_for_base(df, "vs_base", "VSb")
-        if not p3.empty:
-            all_parts.append(p3)
+        append_part(p3)
+        del p3
+        gc.collect()
 
     # ④ VS_VW → prefix 'VSvw'
     if "vs_vw" in df.columns:
         p4 = compute_all_variants_for_base(df, "vs_vw", "VSvw")
-        if not p4.empty:
-            all_parts.append(p4)
+        append_part(p4)
+        del p4
+        gc.collect()
 
-    if not all_parts:
+    if signals_df is None or signals_df.empty:
         logger.error("시그널 계산 결과 없음.")
         return pd.DataFrame(), {}
-
-    signals_df = pd.concat(all_parts, axis=1)
 
     # ZS_base_252, ZS_VW_252 추출 (residualization 기준)
     zs_base_df = signals_df[[c for c in signals_df.columns if "ZS_base_252" in c]].copy() if "ZS_base_252" in signals_df.columns else None
@@ -723,7 +765,7 @@ def compute_all_signals(
                 # PCR_resid_base, PCR_resid_VW 컬럼만 추출
                 resid_cols = [c for c in pcr_df.columns if "_resid_" in c]
                 if resid_cols:
-                    signals_df = signals_df.join(pcr_df[resid_cols], how="left")
+                    signals_df = _append_aligned_columns(signals_df, pcr_df, resid_cols)
             diagnostics["pcr"] = pcr_diag
         except Exception as exc:
             logger.warning(f"PCR 계산 실패: {exc}")
@@ -740,7 +782,7 @@ def compute_all_signals(
             )
             resid_cols = [c for c in ivrv_df.columns if "_resid_" in c]
             if resid_cols:
-                signals_df = signals_df.join(ivrv_df[resid_cols], how="left")
+                signals_df = _append_aligned_columns(signals_df, ivrv_df, resid_cols)
             diagnostics["iv_rv"] = {"n_rows": len(ivrv_df)}
         except Exception as exc:
             logger.warning(f"IV-RV Spread 계산 실패: {exc}")
