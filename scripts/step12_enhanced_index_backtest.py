@@ -34,7 +34,7 @@ import logging
 import pandas as pd
 import numpy as np
 
-from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR
+from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR, REFERENCE_DIR
 from configs.periods import START_YEAR, END_YEAR
 from IVT.models.data_loader import LocalDataLoader
 from IVT.modules.enhanced_portfolio import run_enhanced_backtest
@@ -62,6 +62,28 @@ parser.add_argument("--bearish-only",      action="store_true",
                     help="LONG leg를 끄고 bearish-only ablation 실행")
 parser.add_argument("--eval-start",        type=str,   default="2010-01-01",
                     help="성과 평가 시작일")
+parser.add_argument("--score-file",        type=str,   default="composite_score.parquet",
+                    help="CACHE_DIR/signals 아래 score 파일명 또는 전체 경로")
+parser.add_argument("--threshold-grid",    action="store_true",
+                    help="abs threshold 2.1~3.0 grid를 실행하고 threshold별 성과를 저장")
+parser.add_argument("--grid-start",        type=float, default=2.1,
+                    help="threshold grid 시작값")
+parser.add_argument("--grid-end",          type=float, default=3.0,
+                    help="threshold grid 종료값")
+parser.add_argument("--grid-step",         type=float, default=0.1,
+                    help="threshold grid 간격")
+parser.add_argument("--run-label",         type=str,   default="",
+                    help="비교 실험용 출력 label. 지정 시 threshold_grid_<label> 폴더/파일에 저장")
+parser.add_argument("--entry-frequency",   type=str,   default="daily",
+                    choices=["daily", "weekly"],
+                    help="신규 진입 주기. daily=매일, weekly=주 1회")
+parser.add_argument("--rebalance-weekday", type=int,   default=0,
+                    help="weekly 진입 요일. Monday=0, Friday=4")
+parser.add_argument("--size-mode",         type=str,   default="equal",
+                    choices=["equal", "score_strength"],
+                    help="active weight 산정 방식")
+parser.add_argument("--score-size-cap",    type=float, default=4.0,
+                    help="score_strength sizing이 100%% cap에 도달하는 절대 score")
 args = parser.parse_args()
 start_year: int  = args.start
 end_year: int    = args.end
@@ -70,7 +92,9 @@ end_year: int    = args.end
 # ── 보조 로드 ─────────────────────────────────────────────────────────────────
 
 def load_composite_score() -> pd.DataFrame:
-    score_path = CACHE_DIR / "signals" / "composite_score.parquet"
+    score_path = Path(args.score_file)
+    if not score_path.is_absolute():
+        score_path = CACHE_DIR / "signals" / args.score_file
     if score_path.exists():
         df = pd.read_parquet(score_path)
         logger.info(f"ML composite score 로드: {len(df):,} rows")
@@ -111,7 +135,7 @@ def load_sp500_weights(loader: LocalDataLoader) -> pd.DataFrame:
         logger.warning(f"load_sp500_pit 실패: {exc}")
 
     # Fallback: sp500_list.csv + CRSP 시가총액 계산
-    sp500_csv = _ROOT / "data" / "reference" / "sp500_list.csv"
+    sp500_csv = REFERENCE_DIR / "sp500_list.csv"
     if sp500_csv.exists():
         sp_list = pd.read_csv(sp500_csv)
         sp_list["start"] = pd.to_datetime(sp_list["start"])
@@ -182,6 +206,117 @@ def main() -> None:
     crsp_df            = loader.load_crsp_daily(start_year, end_year)
     vix_df             = load_vix()
 
+    if args.threshold_grid:
+        run_label = args.run_label.strip()
+        label_suffix = f"_{run_label}" if run_label else ""
+        grid_dir = out_dir / f"threshold_grid{label_suffix}"
+        grid_dir.mkdir(parents=True, exist_ok=True)
+
+        thresholds = np.round(
+            np.arange(args.grid_start, args.grid_end + args.grid_step / 2, args.grid_step),
+            1,
+        )
+        logger.info(
+            f"threshold grid 실행: {thresholds.tolist()} "
+            f"(score_file={args.score_file})"
+        )
+
+        perf_rows: list[pd.DataFrame] = []
+        for th in thresholds:
+            logger.info(f"=== threshold={th:.1f} 실행 ===")
+            results = run_enhanced_backtest(
+                composite_score_df=composite_score_df,
+                sp500_weights_df=sp500_weights_df,
+                crsp_df=crsp_df,
+                vix_df=vix_df,
+                max_hold_days=args.max_hold_days,
+                abs_hi_threshold=float(th),
+                abs_lo_threshold=-float(th),
+                entry_pctile=args.entry_pctile,
+                signal_exit_alpha=args.signal_exit_alpha,
+                cost_bps_list=[0.0, 5.0, 10.0, 20.0],
+                bullish=not args.bearish_only,
+                eval_start=args.eval_start,
+                entry_frequency=args.entry_frequency,
+                rebalance_weekday=args.rebalance_weekday,
+                size_mode=args.size_mode,
+                score_size_cap=args.score_size_cap,
+            )
+
+            tag = str(th).replace(".", "_")
+            perf = results["performance"].copy()
+            perf.insert(0, "threshold", float(th))
+            perf_rows.append(perf)
+
+            perf.to_parquet(grid_dir / f"performance_th_{tag}.parquet", index=False)
+            results["daily_returns"].to_parquet(
+                grid_dir / f"daily_returns_th_{tag}.parquet",
+                index=False,
+            )
+            results["trades"].to_parquet(
+                grid_dir / f"trades_th_{tag}.parquet",
+                index=False,
+            )
+            results["active_positions"].to_parquet(
+                grid_dir / f"active_positions_th_{tag}.parquet",
+                index=False,
+            )
+            results["slippage_breakdown"].to_parquet(
+                grid_dir / f"slippage_th_{tag}.parquet",
+                index=False,
+            )
+
+            r10 = perf[perf["cost_bps"] == 10.0]
+            if not r10.empty:
+                row = r10.iloc[0]
+                logger.info(
+                    f"threshold={th:.1f} 10bp | "
+                    f"gross={row['gross_excess_return_ann']*100:.2f}% "
+                    f"net={row['net_excess_return_ann']*100:.2f}% "
+                    f"IR={row['information_ratio']:.2f} "
+                    f"turnover={row['annual_1way_turnover']:.2f} "
+                    f"trades={int(row['n_entry_trades'])}"
+                )
+
+        if perf_rows:
+            grid_perf = pd.concat(perf_rows, ignore_index=True)
+            score_stem = Path(args.score_file).stem
+            out_csv = out_dir / f"threshold_optimization_step12_{score_stem}{label_suffix}.csv"
+            out_parquet = out_dir / f"threshold_optimization_step12_{score_stem}{label_suffix}.parquet"
+            grid_perf.to_csv(out_csv, index=False)
+            grid_perf.to_parquet(out_parquet, index=False)
+            logger.info(f"threshold grid 통합 저장: {out_csv}")
+
+            logger.info("\n" + "=" * 92)
+            logger.info("threshold grid 성과 요약 (10bp 기준):")
+            logger.info(
+                f"{'Th':>4} | {'Gross':>8} | {'Net':>8} | {'IR':>6} | "
+                f"{'TE':>6} | {'MaxDD':>7} | {'Turnover':>8} | {'Trades':>8}"
+            )
+            logger.info("-" * 92)
+            r10 = grid_perf[grid_perf["cost_bps"] == 10.0].sort_values("threshold")
+            for _, row in r10.iterrows():
+                logger.info(
+                    f"{row['threshold']:>4.1f} | "
+                    f"{row['gross_excess_return_ann']*100:>7.2f}% | "
+                    f"{row['net_excess_return_ann']*100:>7.2f}% | "
+                    f"{row['information_ratio']:>6.2f} | "
+                    f"{row['tracking_error_ann']*100:>5.2f}% | "
+                    f"{row['max_active_drawdown']*100:>6.2f}% | "
+                    f"{row['annual_1way_turnover']:>8.2f} | "
+                    f"{int(row['n_entry_trades']):>8}"
+                )
+            logger.info("=" * 92 + "\n")
+
+            scripts_cache = CACHE_DIR / "scripts"
+            scripts_cache.mkdir(parents=True, exist_ok=True)
+            grid_perf.to_parquet(
+                scripts_cache / f"{STEP_NAME}_threshold_grid.parquet",
+                index=False,
+            )
+        logger.info(f"[{STEP_NAME}] threshold grid 완료.")
+        return
+
     logger.info(
         f"백테스트 설정:\n"
         f"  max_hold_days={args.max_hold_days}\n"
@@ -190,7 +325,11 @@ def main() -> None:
         f"  entry_pctile={args.entry_pctile} (deprecated, unused)\n"
         f"  signal_exit_alpha={args.signal_exit_alpha}\n"
         f"  bullish={not args.bearish_only}\n"
-        f"  eval_start={args.eval_start}"
+        f"  eval_start={args.eval_start}\n"
+        f"  entry_frequency={args.entry_frequency}\n"
+        f"  rebalance_weekday={args.rebalance_weekday}\n"
+        f"  size_mode={args.size_mode}\n"
+        f"  score_size_cap={args.score_size_cap}"
     )
 
     # ── 백테스트 실행 ─────────────────────────────────────────────────────
@@ -207,6 +346,10 @@ def main() -> None:
         cost_bps_list=[0.0, 5.0, 10.0, 20.0],
         bullish=not args.bearish_only,
         eval_start=args.eval_start,
+        entry_frequency=args.entry_frequency,
+        rebalance_weekday=args.rebalance_weekday,
+        size_mode=args.size_mode,
+        score_size_cap=args.score_size_cap,
     )
 
     # ── 결과 저장 ─────────────────────────────────────────────────────────

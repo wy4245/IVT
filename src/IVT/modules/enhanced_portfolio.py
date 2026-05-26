@@ -130,7 +130,8 @@ def compute_slippage(
     Returns
     -------
     DataFrame: permno, trade_date, direction, overnight_gap,
-               bid_ask_spread, market_impact, total_slippage, open_imputed.
+               bid_ask_spread, market_impact, total_slippage,
+               weighted_slippage, open_imputed.
     """
     trades = trades_df.copy()
     trades["date"] = pd.to_datetime(trades["date"])
@@ -203,11 +204,12 @@ def compute_slippage(
         + trades["bid_ask_spread"].fillna(0.0)
         + trades["market_impact"].fillna(0.0)
     )
+    trades["weighted_slippage"] = trades["total_slippage"] * aw
 
     return trades[[
-        "permno", "trade_date", "direction",
+        "permno", "trade_date", "direction", "active_weight",
         "overnight_gap", "bid_ask_spread", "market_impact",
-        "total_slippage", "open_imputed",
+        "total_slippage", "weighted_slippage", "open_imputed",
     ]].copy()
 
 
@@ -228,6 +230,10 @@ def run_enhanced_backtest(
     cost_bps_list: list[float] | None = None,
     bullish: bool = True,
     eval_start: str = "2010-01-01",
+    entry_frequency: str = "daily",
+    rebalance_weekday: int = 0,
+    size_mode: str = "equal",
+    score_size_cap: float = 4.0,
 ) -> dict:
     """
     Enhanced Index 백테스트 (plan.md 3.1 pseudocode 기반).
@@ -251,6 +257,10 @@ def run_enhanced_backtest(
     cost_bps_list      : 거래비용 시나리오 (bp). 기본값 [0, 5, 10, 20].
     bullish            : True이면 LONG overweight 활성. False이면 bearish-only ablation.
     eval_start         : 평가 구간 시작일 (기본 '2010-01-01').
+    entry_frequency    : 신규 진입 주기. 'daily' 또는 'weekly'.
+    rebalance_weekday  : weekly 진입 요일. Monday=0.
+    size_mode          : 'equal'이면 기존 cap 방식, 'score_strength'이면 threshold 초과 강도 비례.
+    score_size_cap     : score_strength가 100% cap에 도달하는 절대 score.
 
     Returns
     -------
@@ -263,11 +273,29 @@ def run_enhanced_backtest(
     """
     if cost_bps_list is None:
         cost_bps_list = [0.0, 5.0, 10.0, 20.0]
+    if entry_frequency not in {"daily", "weekly"}:
+        raise ValueError("entry_frequency must be 'daily' or 'weekly'")
+    if size_mode not in {"equal", "score_strength"}:
+        raise ValueError("size_mode must be 'equal' or 'score_strength'")
+
+    def _score_scale(score: float, threshold: float, direction: str) -> float:
+        if size_mode == "equal":
+            return 1.0
+
+        if direction == "short":
+            excess = score - threshold
+            denom = max(score_size_cap - threshold, 1e-12)
+        else:
+            excess = abs(score) - abs(threshold)
+            denom = max(score_size_cap - abs(threshold), 1e-12)
+        return float(np.clip(excess / denom, 0.0, 1.0))
 
     # ── 입력 정규화 ───────────────────────────────────────────────────────────
     score_df = composite_score_df.copy()
     score_df["date"] = pd.to_datetime(score_df["date"])
-    score_col = [c for c in score_df.columns if c not in ("permno", "date")][0]
+    score_col = "score" if "score" in score_df.columns else [
+        c for c in score_df.columns if c not in ("permno", "date")
+    ][0]
     score_df = score_df.rename(columns={score_col: "score"})
 
     weights_df = sp500_weights_df.copy()
@@ -404,15 +432,28 @@ def run_enhanced_backtest(
             new_tilts[perm] = tilt
 
         # ── 1단계: 절대 임계값으로 SHORT / LONG 후보 선별 ─────────────────────
-        if not entry_blocked_by_risk:
+        entry_allowed_by_schedule = (
+            entry_frequency == "daily"
+            or int(pd.Timestamp(t).weekday()) == int(rebalance_weekday)
+        )
+        if not entry_blocked_by_risk and entry_allowed_by_schedule:
             exclude_set = set(new_tilts) | set(reentry_block)
 
-            short_final = [
-                perm for perm in prev_scores.index
-                if float(prev_scores.get(perm, np.nan)) > abs_hi_threshold
-                and perm in sp_today.index
-                and perm not in exclude_set
-            ]
+            short_final = []
+            short_scales = {}
+            for perm in prev_scores.index:
+                score_val = float(prev_scores.get(perm, np.nan))
+                if (
+                    score_val > abs_hi_threshold
+                    and perm in sp_today.index
+                    and perm not in exclude_set
+                ):
+                    scale = _score_scale(score_val, abs_hi_threshold, "short")
+                    if scale > 0:
+                        short_final.append(perm)
+                        short_scales[perm] = scale
+
+            long_scales = {}
             long_final = (
                 [
                     perm for perm in prev_scores.index
@@ -420,15 +461,21 @@ def run_enhanced_backtest(
                     and perm in sp_today.index
                     and perm not in exclude_set
                     and perm not in set(short_final)
+                    and _score_scale(float(prev_scores.get(perm, np.nan)), abs_lo_threshold, "long") > 0
                 ]
                 if bullish else []
             )
+            if bullish and long_final:
+                long_scales = {
+                    perm: _score_scale(float(prev_scores.get(perm, np.nan)), abs_lo_threshold, "long")
+                    for perm in long_final
+                }
 
             # ── 3단계: SHORT 포지션 실행 ────────────────────────────────────────
             entry_proceeds_pool = 0.0
             for perm in short_final:
                 idx_w = float(sp_today.get(perm, 0.0))
-                sell_amount = min(idx_w, MAX_ACTIVE_WEIGHT)
+                sell_amount = min(idx_w, MAX_ACTIVE_WEIGHT) * float(short_scales.get(perm, 1.0))
                 if sell_amount <= 0:
                     continue
 
@@ -450,11 +497,20 @@ def run_enhanced_backtest(
 
             # ── 3단계: LONG 포지션 실행 ─────────────────────────────────────────
             if long_final and entry_proceeds_pool > 0:
-                raw_alloc = entry_proceeds_pool / len(long_final)
-                alloc = min(raw_alloc, MAX_ACTIVE_WEIGHT)
+                if size_mode == "score_strength":
+                    denom = sum(long_scales.values())
+                else:
+                    denom = float(len(long_final))
                 actual_spend = 0.0
 
                 for perm in long_final:
+                    raw_alloc = (
+                        entry_proceeds_pool * float(long_scales.get(perm, 1.0)) / denom
+                        if denom > 0 else 0.0
+                    )
+                    alloc = min(raw_alloc, MAX_ACTIVE_WEIGHT)
+                    if alloc <= 0:
+                        continue
                     tilt = TiltState(
                         permno=perm,
                         direction="long",
@@ -570,14 +626,43 @@ def run_enhanced_backtest(
     # ── 거래비용 시나리오별 성과 ──────────────────────────────────────────────
     perf_rows: list[dict] = []
     if not daily_ret_df.empty:
+        eval_start_ts = pd.Timestamp(eval_start)
+        eval_end_ts = daily_ret_df["date"].max()
+        eval_entry_trades = entry_trades.copy()
+        if not eval_entry_trades.empty:
+            eval_entry_trades = eval_entry_trades[
+                (eval_entry_trades["date"] >= eval_start_ts)
+                & (eval_entry_trades["date"] <= eval_end_ts)
+            ].copy()
+        eval_slippage_df = slippage_df.copy()
+        if not eval_slippage_df.empty and "trade_date" in eval_slippage_df.columns:
+            eval_slippage_df = eval_slippage_df[
+                (eval_slippage_df["trade_date"] >= eval_start_ts)
+                & (eval_slippage_df["trade_date"] <= eval_end_ts)
+            ].copy()
+
         n_days = len(daily_ret_df)
-        n_entry = len(entry_trades) if not entry_trades.empty else 0
+        n_entry = len(eval_entry_trades) if not eval_entry_trades.empty else 0
+        entry_notional = (
+            float(eval_entry_trades["active_weight"].abs().sum())
+            if not eval_entry_trades.empty and "active_weight" in eval_entry_trades.columns
+            else 0.0
+        )
         gross_arr = daily_ret_df["gross_active_ret"].values
+        slippage_by_date = (
+            eval_slippage_df.groupby("trade_date")["weighted_slippage"].sum()
+            if not eval_slippage_df.empty and "weighted_slippage" in eval_slippage_df.columns
+            else pd.Series(dtype=float)
+        )
+        slippage_arr = (
+            daily_ret_df["date"].map(slippage_by_date).fillna(0.0).to_numpy()
+            if not daily_ret_df.empty else np.array([])
+        )
 
         for cost_bp in cost_bps_list:
-            # round-trip 비용: 진입 × 2 편도, 일별 평균 배분
-            daily_cost = (cost_bp / 10_000.0) * 2.0 * n_entry / max(n_days, 1)
-            net_arr = gross_arr - daily_cost
+            # round-trip 비용: 실제 active notional 기준 편도 비용 × 2를 일별 평균 배분
+            daily_cost = (cost_bp / 10_000.0) * 2.0 * entry_notional / max(n_days, 1)
+            net_arr = gross_arr - slippage_arr - daily_cost
 
             ann = 252
             gross_mean_ann = float(gross_arr.mean() * ann)
@@ -587,13 +672,13 @@ def run_enhanced_backtest(
             te_ann         = float(gross_arr.std(ddof=1) * np.sqrt(ann))
             ir             = float(gross_excess / te_ann) if te_ann > 0 else np.nan
 
-            # 최대 active drawdown
-            cum = np.cumsum(gross_arr)
+            # 최대 active drawdown (net 기준)
+            cum = np.cumsum(net_arr)
             peak = np.maximum.accumulate(cum)
             max_dd = float((cum - peak).min())
 
             # 연간 turnover (편도 거래금액 합계 / AUM 근사)
-            turnover_ann = float(n_entry * MAX_ACTIVE_WEIGHT * 252 / max(n_days, 1))
+            turnover_ann = float(entry_notional * 252 / max(n_days, 1))
 
             perf_rows.append({
                 "cost_bps":                  cost_bp,
@@ -605,6 +690,8 @@ def run_enhanced_backtest(
                 "annual_1way_turnover":      turnover_ann,
                 "n_days":                    n_days,
                 "n_entry_trades":            n_entry,
+                "entry_notional":            entry_notional,
+                "avg_daily_slippage":        float(slippage_arr.mean()) if len(slippage_arr) else 0.0,
                 "avg_residual_proceeds_ratio": float(daily_ret_df["residual_proceeds_ratio"].mean()),
                 "avg_long_dilution_ratio":     float(daily_ret_df["long_dilution_ratio"].mean()),
                 "max_abs_active_weight_sum":   float(daily_ret_df["active_weight_sum"].abs().max()),

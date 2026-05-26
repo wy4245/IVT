@@ -29,7 +29,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "src"))
 
-from configs.paths import RAW_DIR, CACHE_DIR, PROJECT_DIR
+from configs.paths import RAW_DIR, CACHE_DIR, DATA_DIR, PROJECT_DIR, REFERENCE_DIR
 from configs.periods import START_YEAR, END_YEAR
 from IVT.models.ff_loader import download_ff3_daily, compute_weekly_ff3
 from IVT.models.wrds_fetcher import WRDSFetcher
@@ -67,7 +67,6 @@ FORCE = args.force
 SKIP_IBES = args.skip_ibes
 FORCE_CORRUPT_REFETCH = args.force_corrupt_refetch
 SECTION_FILTER = set(args.only) if args.only else None
-REFERENCE_DIR = PROJECT_DIR / "data" / "reference"
 
 
 def should_run(*names: str) -> bool:
@@ -342,7 +341,7 @@ def run_final_validation() -> pd.DataFrame:
         records.append(rec)
 
     report = pd.DataFrame(records)
-    out_dir = PROJECT_DIR / "data" / "result" / "fetch"
+    out_dir = DATA_DIR / "result" / "fetch"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "data_fetch_validation.csv"
     report.to_csv(out, index=False)

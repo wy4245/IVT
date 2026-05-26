@@ -34,11 +34,16 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR
+from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR, REFERENCE_DIR
 from configs.periods import START_YEAR, END_YEAR
 from IVT.models.data_loader import LocalDataLoader
 from IVT.modules.signal_features import compute_all_signals
-from IVT.modules.signal_validation import validate_all_signals
+from IVT.modules.signal_validation import (
+    DEFAULT_THRESHOLD_GRID,
+    run_threshold_grid_for_signal,
+    select_features_from_threshold_grid,
+    validate_all_signals,
+)
 
 STEP_NAME = "step10_compute_signals"
 
@@ -51,12 +56,21 @@ parser.add_argument("--end",         type=int,  default=END_YEAR)
 parser.add_argument("--skip-pcr",    action="store_true")
 parser.add_argument("--skip-iv-rv",  action="store_true")
 parser.add_argument("--resid-window", type=int, default=504, help="PCR/IVRV residualization 창")
+parser.add_argument("--skip-threshold-grid", action="store_true",
+                    help="2.1~3.0 threshold grid 및 selected_features 산출을 건너뜀")
+parser.add_argument("--selection-top-k", type=int, default=15,
+                    help="threshold grid 기반 selected feature 최대 개수")
+parser.add_argument("--eval-start", type=str, default="2010-01-01",
+                    help="개별 시그널 검증/threshold grid 평가 시작일")
 args = parser.parse_args()
 start_year: int  = args.start
 end_year: int    = args.end
 skip_pcr: bool   = args.skip_pcr
 skip_iv_rv: bool = args.skip_iv_rv
 resid_window: int = args.resid_window
+skip_threshold_grid: bool = args.skip_threshold_grid
+selection_top_k: int = args.selection_top_k
+eval_start_arg: str = args.eval_start
 
 
 # ── 보조 로드 함수 ────────────────────────────────────────────────────────────
@@ -113,7 +127,7 @@ def load_weekly_returns(loader: LocalDataLoader) -> pd.DataFrame:
 
 
 def load_sp500_weekly_ret(loader: LocalDataLoader) -> pd.Series | None:
-    for p in [_ROOT / "data" / "reference" / "sp500_return.csv", CACHE_DIR / "sp500_return.parquet"]:
+    for p in [REFERENCE_DIR / "sp500_return.csv", CACHE_DIR / "sp500_return.parquet"]:
         if p.exists():
             df = pd.read_csv(p) if p.suffix == ".csv" else pd.read_parquet(p)
             df["date"] = pd.to_datetime(df.iloc[:, 0])
@@ -250,7 +264,7 @@ def main() -> None:
 
     # ── 개별 시그널 검증 (2010년 이후, plan.md 분석 기간) ────────────────────
     logger.info("=== 개별 시그널 검증 (2010년~ net excess return > 0% 기준) ===")
-    eval_start = pd.Timestamp("2010-01-01")
+    eval_start = pd.Timestamp(eval_start_arg)
 
     # signals_df를 dict로 변환 (각 컬럼 → 개별 DataFrame)
     # 2010년 이후 필터링
@@ -278,6 +292,46 @@ def main() -> None:
     if summary_df.empty:
         logger.warning("시그널 검증 결과 없음.")
         return
+
+    # ── plan_enhanced.md: threshold 2.1~3.0 grid + selected feature 산출 ──
+    if not skip_threshold_grid:
+        logger.info("=== threshold grid 검증 (2.1~3.0, plan_enhanced) ===")
+        grid_rows: list[pd.DataFrame] = []
+        for signal_col, sig_df in signals_dict_eval.items():
+            logger.info(f"threshold grid: {signal_col}")
+            try:
+                grid_rows.append(
+                    run_threshold_grid_for_signal(
+                        signal_df=sig_df,
+                        returns_df=weekly_ret_eval,
+                        signal_col=signal_col,
+                        sp500_ret=sp500_ret,
+                        thresholds=DEFAULT_THRESHOLD_GRID,
+                        max_hold_weeks=4,
+                        cost_bps=10.0,
+                    )
+                )
+            except Exception as exc:
+                logger.warning(f"[{signal_col}] threshold grid 실패: {exc}")
+
+        if grid_rows:
+            threshold_grid_df = pd.concat(grid_rows, ignore_index=True)
+            threshold_grid_path = val_dir / "threshold_grid_all_signals.csv"
+            threshold_grid_df.to_csv(threshold_grid_path, index=False)
+            threshold_grid_df.to_parquet(val_dir / "threshold_grid_all_signals.parquet", index=False)
+            logger.info(f"threshold grid 저장: {threshold_grid_path}")
+
+            selected_df = select_features_from_threshold_grid(
+                threshold_grid_df,
+                top_k=selection_top_k,
+                min_trades=100,
+            )
+            selected_path = val_dir / "selected_features.csv"
+            selected_df.to_csv(selected_path, index=False)
+            selected_df.to_parquet(val_dir / "selected_features.parquet", index=False)
+            logger.info(f"selected features 저장: {selected_path} ({len(selected_df)}개)")
+        else:
+            logger.warning("threshold grid 결과 없음.")
 
     # ── 진단 보고 (plan.md: 참고용 — 앙상블 투입 기준 아님) ──────────────────
     passed_ref = summary_df[summary_df["pass"]] if "pass" in summary_df.columns else summary_df.iloc[:0]

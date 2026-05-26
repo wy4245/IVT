@@ -8,7 +8,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from configs.paths import RAW_DIR, CACHE_DIR, PROJECT_DIR
+from configs.paths import RAW_DIR, CACHE_DIR, PROJECT_DIR, REFERENCE_DIR
 from configs.params import (
     MONEYNESS_LO, MONEYNESS_HI,
     PRICE_MIN, IV_MIN, IV_MAX,
@@ -441,7 +441,7 @@ class LocalDataLoader:
         DataFrame: date, permno, weight  (날짜별 시가총액 가중치, 합=1)
         """
         self._check_ssd()
-        csv_path = PROJECT_DIR / "data" / "reference" / "sp500_list.csv"
+        csv_path = REFERENCE_DIR / "sp500_list.csv"
         if not csv_path.exists():
             raise DataLoadError(f"sp500_list.csv 없음: {csv_path}")
 

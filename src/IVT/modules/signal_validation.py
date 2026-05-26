@@ -2,11 +2,10 @@
 개별 시그널 단독 백테스트 + 통과/제외 판정.
 plan.md 섹션 3.1 — 개별 시그널 검증 (앙상블 진행 전 필수 관문).
 
-통과 기준:
-  - gross excess return > 0% AND 10bp net > 0%
-  - t-stat > 1.65 (단측)
-  - hit_rate > 50%
-  - max_drawdown_vs_bench > -10%
+진단 기준:
+  - net excess return > 0% (참고용)
+  - t-stat, hit_rate, max drawdown은 ranking/해석용 보조 지표
+  - step10 결과로 feature를 선별하지 않고 56개 전부 step11에 투입
 """
 import logging
 from pathlib import Path
@@ -31,6 +30,28 @@ PASS_HIT_RATE: float = 0.50             # 참고용 hit rate 기준
 PASS_MAX_DD: float = -0.10              # 참고용 max drawdown 기준
 
 
+DEFAULT_THRESHOLD_GRID: tuple[float, ...] = tuple(round(x, 1) for x in np.arange(2.1, 3.01, 0.1))
+
+
+def _infer_abs_thresholds(signal_col: str) -> tuple[float, float]:
+    """plan.md의 시그널 계열별 절대 진입 임계값."""
+    if signal_col.startswith("Acc_"):
+        return 1.5, -1.5
+    if signal_col.startswith("Streak_"):
+        try:
+            n = float(signal_col.rsplit("_", 1)[-1])
+            return n, -n
+        except ValueError:
+            return 3.0, -3.0
+    return 2.0, -2.0
+
+
+def _thresholds_for_signal(signal_col: str, abs_threshold: float | None = None) -> tuple[float, float]:
+    if abs_threshold is not None:
+        return float(abs_threshold), -float(abs_threshold)
+    return _infer_abs_thresholds(signal_col)
+
+
 def run_signal_backtest(
     signal_df: pd.DataFrame,
     returns_df: pd.DataFrame,
@@ -39,6 +60,7 @@ def run_signal_backtest(
     entry_pctile: float = 0.95,
     max_hold_weeks: int = 4,
     cost_bps: float = 10.0,
+    abs_threshold: float | None = None,
 ) -> dict:
     """
     단일 시그널 단독 rule-based 백테스트 (bearish underweight).
@@ -52,7 +74,7 @@ def run_signal_backtest(
     signal_col : signal_df에서 신호로 사용할 컬럼명.
     sp500_ret : (선택) pd.Series, index=date, values=S&P500 주별 수익률.
                 None이면 초과수익률 계산을 건너뜀 (excess_return_ann=nan).
-    entry_pctile : cross-sectional 상위 분위 임계치. 기본값 0.95 (상위 5%).
+    entry_pctile : Deprecated. plan.md 기준 절대 임계값을 사용하므로 무시됨.
     max_hold_weeks : 최대 보유 주 수. 기본값 4.
     cost_bps : 편도 거래비용 (bp). 기본값 10bp.
 
@@ -80,11 +102,10 @@ def run_signal_backtest(
     ret = returns_df[["permno", "date", "weekly_ret"]].copy()
     ret["date"] = pd.to_datetime(ret["date"])
 
-    # ── 시그널 임계치 계산 (cross-sectional) ─────────────────────────────────
-    sig["threshold"] = sig.groupby("date")[signal_col].transform(
-        lambda x: x.quantile(entry_pctile)
-    )
-    sig["is_entry"] = sig[signal_col] >= sig["threshold"]
+    # ── 시그널 임계치 계산 (plan.md: 절대 임계값, cross-sectional fill 금지) ──
+    hi_threshold, lo_threshold = _thresholds_for_signal(signal_col, abs_threshold)
+    sig["is_short_entry"] = sig[signal_col] > hi_threshold
+    sig["is_long_entry"] = sig[signal_col] < lo_threshold
 
     # ── 종목별 진입/청산 시뮬레이션 ──────────────────────────────────────────
     # 포지션 추적: {permno → hold_weeks_remaining}
@@ -95,8 +116,11 @@ def run_signal_backtest(
     sig_pivot = sig.pivot_table(
         index="date", columns="permno", values=signal_col, aggfunc="last"
     )
-    entry_pivot = sig.pivot_table(
-        index="date", columns="permno", values="is_entry", aggfunc="last"
+    short_entry_pivot = sig.pivot_table(
+        index="date", columns="permno", values="is_short_entry", aggfunc="last"
+    ).fillna(False)
+    long_entry_pivot = sig.pivot_table(
+        index="date", columns="permno", values="is_long_entry", aggfunc="last"
     ).fillna(False)
 
     # 수익률 피벗
@@ -112,16 +136,21 @@ def run_signal_backtest(
         return _empty_backtest_result()
 
     sig_pivot = sig_pivot.reindex(index=common_dates, columns=common_permnos)
-    entry_pivot = entry_pivot.reindex(index=common_dates, columns=common_permnos).fillna(False)
+    short_entry_pivot = short_entry_pivot.reindex(index=common_dates, columns=common_permnos).fillna(False)
+    long_entry_pivot = long_entry_pivot.reindex(index=common_dates, columns=common_permnos).fillna(False)
     ret_pivot = ret_pivot.reindex(index=common_dates, columns=common_permnos)
 
     # ── 주별 전략 수익률 계산 ─────────────────────────────────────────────────
     weekly_strategy_rets: list[float] = []
+    weekly_costs: list[float] = []
     weekly_bench_rets: list[float] = []
     n_trades = 0
 
-    # 이진 포지션 상태: hold_weeks matrix (dates × permnos)
-    hold_weeks = pd.DataFrame(
+    # 이진 포지션 상태: direction별 hold_weeks matrix (dates × permnos)
+    short_hold_weeks = pd.DataFrame(
+        0, index=common_dates, columns=common_permnos, dtype=int
+    )
+    long_hold_weeks = pd.DataFrame(
         0, index=common_dates, columns=common_permnos, dtype=int
     )
 
@@ -132,56 +161,69 @@ def run_signal_backtest(
         prev_d = common_dates[i - 1]
 
         # 전기 포지션 가져오기
-        prev_hold = hold_weeks.loc[prev_d].copy()
+        prev_short_hold = short_hold_weeks.loc[prev_d].copy()
+        prev_long_hold = long_hold_weeks.loc[prev_d].copy()
 
-        # 청산 판정: signal 소멸 (signal_col < 0, exit_threshold=0) or max_hold_weeks 도달
+        # 청산 판정: 0선 crossing or max_hold_weeks 도달
         prev_signal = sig_pivot.loc[prev_d]
-        signal_exit = prev_signal < 0
-        time_exit = prev_hold >= max_hold_weeks
+        short_exit = (prev_signal <= 0) | (prev_short_hold >= max_hold_weeks)
+        long_exit = (prev_signal >= 0) | (prev_long_hold >= max_hold_weeks)
 
-        closed = prev_hold.where(~(signal_exit | time_exit), other=0)
-        # 실제로 열린 것만 hold 유지
-        current_hold = closed.where(closed > 0, other=0)
+        updated_short = prev_short_hold.copy()
+        updated_long = prev_long_hold.copy()
+        updated_short[short_exit] = 0
+        updated_long[long_exit] = 0
 
-        # 신규 진입: 이번 기에 entry 조건 & 현재 포지션 없음
-        new_entries = entry_pivot.loc[prev_d] & (current_hold == 0)
-        n_trades += int(new_entries.sum())
-        current_hold[new_entries] = 1
+        no_existing = (updated_short == 0) & (updated_long == 0)
+        new_short_entries = short_entry_pivot.loc[prev_d] & no_existing
+        new_long_entries = long_entry_pivot.loc[prev_d] & no_existing & ~new_short_entries
+        n_trades += int(new_short_entries.sum() + new_long_entries.sum())
 
-        # hold_weeks 갱신
-        hold_weeks.loc[d] = current_hold.where(current_hold > 0, other=0).astype(int)
-        hold_weeks.loc[d] = hold_weeks.loc[d].clip(lower=0) + (current_hold > 0).astype(int) - (current_hold > 0).astype(int)
-        # 올바른 hold 증가: 이미 열린 포지션 +1, 새 진입 = 1
-        opened_mask = current_hold > 0
-        updated_hold = prev_hold.copy()
-        updated_hold[signal_exit | time_exit] = 0
-        updated_hold[new_entries] = 1
-        updated_hold[opened_mask & ~new_entries] = updated_hold[opened_mask & ~new_entries] + 1
-        updated_hold = updated_hold.clip(lower=0)
-        hold_weeks.loc[d] = updated_hold
+        updated_short[new_short_entries] = 1
+        updated_long[new_long_entries] = 1
+        updated_short[(updated_short > 0) & ~new_short_entries] += 1
+        updated_long[(updated_long > 0) & ~new_long_entries] += 1
 
-        # 이번 기 포지션: bearish (underweight) = -1 (signal 보유 시)
-        position = (updated_hold > 0).astype(float) * (-1.0)
+        short_hold_weeks.loc[d] = updated_short.clip(lower=0)
+        long_hold_weeks.loc[d] = updated_long.clip(lower=0)
 
         # 주별 수익률 계산 (equal-weight active positions)
         curr_ret = ret_pivot.loc[d]
-        n_active = (position != 0).sum()
-        if n_active > 0:
-            strat_ret = (position * curr_ret).sum() / n_active
-            # 거래비용: 신규 진입 종목에만 적용 (round-trip → 진입 시 편도, 청산 시 편도)
-            n_new = int(new_entries.sum())
-            cost = n_new * (cost_bps / 10000.0) * 2 / max(n_active, 1)  # 편도×2 = round-trip
-        else:
-            strat_ret = 0.0
-            cost = 0.0
-
-        weekly_strategy_rets.append(float(strat_ret - cost))
-
-        # 벤치마크 수익률
         if sp500_ret is not None and d in sp500_ret.index:
-            weekly_bench_rets.append(float(sp500_ret.loc[d]))
+            bench_ret = float(sp500_ret.loc[d])
         else:
-            weekly_bench_rets.append(0.0)
+            bench_ret = 0.0
+
+        valid_ret = curr_ret.notna()
+        short_mask = (updated_short > 0) & valid_ret
+        long_mask = (updated_long > 0) & valid_ret
+        n_short = int(short_mask.sum())
+        n_long = int(long_mask.sum())
+
+        if n_short > 0:
+            short_ret = float(curr_ret[short_mask].mean())
+            if n_long > 0:
+                long_ret = float(curr_ret[long_mask].mean())
+                active_ret = long_ret - short_ret
+                active_slots = n_short + n_long
+            else:
+                # SHORT-only long-only overlay: 매도 대금은 benchmark-like book에 환수.
+                active_ret = bench_ret - short_ret
+                active_slots = n_short
+        else:
+            # LONG 후보만 있는 경우는 short proceeds가 없어 self-financing이 아님.
+            active_ret = 0.0
+            active_slots = 0
+
+        n_new = int(new_short_entries.sum() + new_long_entries.sum())
+        cost = (
+            n_new * (cost_bps / 10000.0) * 2 / max(active_slots, 1)
+            if active_slots > 0 else 0.0
+        )
+
+        weekly_strategy_rets.append(float(active_ret - cost))
+        weekly_costs.append(float(cost))
+        weekly_bench_rets.append(bench_ret)
 
     # ── 성과 계산 ─────────────────────────────────────────────────────────────
     if len(weekly_strategy_rets) < 4:
@@ -189,13 +231,13 @@ def run_signal_backtest(
         return _empty_backtest_result()
 
     strat_arr = np.array(weekly_strategy_rets)
+    cost_arr = np.array(weekly_costs)
     bench_arr = np.array(weekly_bench_rets)
-    excess_arr = strat_arr - bench_arr
+    # strat_arr 자체가 benchmark 대비 active excess return이다.
+    excess_arr = strat_arr
 
     # gross: cost=0 기준 재계산
-    gross_strat = np.array([s + (cost_bps / 10000.0 * 2 * n_trades / max(len(strat_arr), 1))
-                             for s in strat_arr])  # 근사 복원
-    gross_excess = excess_arr + (cost_bps / 10000.0 * 2 * n_trades / max(len(strat_arr), 1))
+    gross_excess = excess_arr + cost_arr
     gross_excess_ann = float(gross_excess.mean() * 52)
     net_excess_ann = float(excess_arr.mean() * 52)
 
@@ -208,11 +250,9 @@ def run_signal_backtest(
     # Hit rate (주별 초과수익 > 0 비율)
     hit_rate = float((excess_arr > 0).mean())
 
-    # bearish/bullish 분리 hit rate (bearish = strat < 0 → 벤치 하락 시 이익)
-    bearish_win = (strat_arr < 0) & (bench_arr < strat_arr)
-    bullish_win = (strat_arr > 0) & (bench_arr < strat_arr)
-    bearish_hit = float(bearish_win[strat_arr != 0].mean()) if (strat_arr != 0).any() else np.nan
-    bullish_hit = float(bullish_win[strat_arr != 0].mean()) if (strat_arr != 0).any() else np.nan
+    # direction별 상세 hit rate는 단독 진단의 단순화된 overlay에서는 별도 분리하지 않음.
+    bearish_hit = np.nan
+    bullish_hit = np.nan
 
     # Max drawdown vs benchmark
     cum_excess = np.cumsum(excess_arr)
@@ -232,6 +272,7 @@ def run_signal_backtest(
         "pass":                    passed,
         "n_weeks":                 n_obs,
         "n_trades":                n_trades,
+        "threshold":               hi_threshold,
         "bearish_hit_rate":        bearish_hit,
         "bullish_hit_rate":        bullish_hit,
     }
@@ -245,6 +286,146 @@ def run_signal_backtest(
     return result
 
 
+def run_signal_backtest_series(
+    signal_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    signal_col: str,
+    sp500_ret: pd.Series | None = None,
+    max_hold_weeks: int = 4,
+    cost_bps: float = 10.0,
+    abs_threshold: float | None = None,
+) -> pd.DataFrame:
+    """
+    단일 시그널 전략의 주별 return/trade series를 반환한다.
+
+    step10.5 연도별 리포트용 helper. run_signal_backtest와 같은 절대 threshold,
+    equal-weight active overlay 규칙을 사용한다.
+    """
+    if isinstance(signal_df.index, pd.MultiIndex) and signal_df.index.names == ["permno", "date"]:
+        sig = signal_df[[signal_col]].reset_index()
+    else:
+        sig = signal_df[["permno", "date", signal_col]].copy()
+
+    sig["date"] = pd.to_datetime(sig["date"])
+    ret = returns_df[["permno", "date", "weekly_ret"]].copy()
+    ret["date"] = pd.to_datetime(ret["date"])
+
+    hi_threshold, lo_threshold = _thresholds_for_signal(signal_col, abs_threshold)
+    sig["is_short_entry"] = sig[signal_col] > hi_threshold
+    sig["is_long_entry"] = sig[signal_col] < lo_threshold
+
+    sig_pivot = sig.pivot_table(
+        index="date", columns="permno", values=signal_col, aggfunc="last"
+    )
+    short_entry_pivot = sig.pivot_table(
+        index="date", columns="permno", values="is_short_entry", aggfunc="last"
+    ).fillna(False)
+    long_entry_pivot = sig.pivot_table(
+        index="date", columns="permno", values="is_long_entry", aggfunc="last"
+    ).fillna(False)
+    ret_pivot = ret.pivot_table(
+        index="date", columns="permno", values="weekly_ret", aggfunc="last"
+    )
+
+    common_dates = sorted(set(sig_pivot.index) & set(ret_pivot.index))
+    common_permnos = sorted(set(sig_pivot.columns) & set(ret_pivot.columns))
+    if not common_dates or not common_permnos:
+        return pd.DataFrame()
+
+    sig_pivot = sig_pivot.reindex(index=common_dates, columns=common_permnos)
+    short_entry_pivot = short_entry_pivot.reindex(index=common_dates, columns=common_permnos).fillna(False)
+    long_entry_pivot = long_entry_pivot.reindex(index=common_dates, columns=common_permnos).fillna(False)
+    ret_pivot = ret_pivot.reindex(index=common_dates, columns=common_permnos)
+
+    short_hold_weeks = pd.DataFrame(0, index=common_dates, columns=common_permnos, dtype=int)
+    long_hold_weeks = pd.DataFrame(0, index=common_dates, columns=common_permnos, dtype=int)
+
+    rows: list[dict] = []
+    for i, d in enumerate(common_dates):
+        if i == 0:
+            continue
+
+        prev_d = common_dates[i - 1]
+        prev_short_hold = short_hold_weeks.loc[prev_d].copy()
+        prev_long_hold = long_hold_weeks.loc[prev_d].copy()
+        prev_signal = sig_pivot.loc[prev_d]
+
+        short_exit = (prev_signal <= 0) | (prev_short_hold >= max_hold_weeks)
+        long_exit = (prev_signal >= 0) | (prev_long_hold >= max_hold_weeks)
+
+        updated_short = prev_short_hold.copy()
+        updated_long = prev_long_hold.copy()
+        updated_short[short_exit] = 0
+        updated_long[long_exit] = 0
+
+        no_existing = (updated_short == 0) & (updated_long == 0)
+        new_short_entries = short_entry_pivot.loc[prev_d] & no_existing
+        new_long_entries = long_entry_pivot.loc[prev_d] & no_existing & ~new_short_entries
+
+        updated_short[new_short_entries] = 1
+        updated_long[new_long_entries] = 1
+        updated_short[(updated_short > 0) & ~new_short_entries] += 1
+        updated_long[(updated_long > 0) & ~new_long_entries] += 1
+
+        short_hold_weeks.loc[d] = updated_short.clip(lower=0)
+        long_hold_weeks.loc[d] = updated_long.clip(lower=0)
+
+        curr_ret = ret_pivot.loc[d]
+        bench_ret = float(sp500_ret.loc[d]) if sp500_ret is not None and d in sp500_ret.index else 0.0
+
+        valid_ret = curr_ret.notna()
+        short_mask = (updated_short > 0) & valid_ret
+        long_mask = (updated_long > 0) & valid_ret
+        n_short = int(short_mask.sum())
+        n_long = int(long_mask.sum())
+        n_new_short = int(new_short_entries.sum())
+        n_new_long = int(new_long_entries.sum())
+
+        if n_short > 0:
+            short_ret = float(curr_ret[short_mask].mean())
+            if n_long > 0:
+                long_ret = float(curr_ret[long_mask].mean())
+                gross_excess_ret = long_ret - short_ret
+                active_slots = n_short + n_long
+            else:
+                long_ret = np.nan
+                gross_excess_ret = bench_ret - short_ret
+                active_slots = n_short
+        else:
+            short_ret = np.nan
+            long_ret = np.nan
+            gross_excess_ret = 0.0
+            active_slots = 0
+
+        n_new_entries = n_new_short + n_new_long
+        cost = (
+            n_new_entries * (cost_bps / 10000.0) * 2 / max(active_slots, 1)
+            if active_slots > 0 else 0.0
+        )
+        net_excess_ret = gross_excess_ret - cost
+
+        rows.append({
+            "date": pd.Timestamp(d),
+            "signal_col": signal_col,
+            "threshold": hi_threshold,
+            "gross_excess_ret": float(gross_excess_ret),
+            "net_excess_ret": float(net_excess_ret),
+            "cost_ret": float(cost),
+            "sp500_ret": bench_ret,
+            "short_ret": short_ret,
+            "long_ret": long_ret,
+            "n_short": n_short,
+            "n_long": n_long,
+            "active_slots": active_slots,
+            "n_new_short_entries": n_new_short,
+            "n_new_long_entries": n_new_long,
+            "n_entry_trades": n_new_entries,
+            "turnover_proxy": float(n_new_entries / max(active_slots, 1)) if active_slots > 0 else 0.0,
+        })
+
+    return pd.DataFrame(rows)
+
+
 def _empty_backtest_result() -> dict:
     """데이터 부족 시 반환할 빈 결과."""
     return {
@@ -256,9 +437,107 @@ def _empty_backtest_result() -> dict:
         "pass":                    False,
         "n_weeks":                 0,
         "n_trades":                0,
+        "threshold":               np.nan,
         "bearish_hit_rate":        np.nan,
         "bullish_hit_rate":        np.nan,
     }
+
+
+def run_threshold_grid_for_signal(
+    signal_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    signal_col: str,
+    sp500_ret: pd.Series | None = None,
+    thresholds: list[float] | tuple[float, ...] = DEFAULT_THRESHOLD_GRID,
+    max_hold_weeks: int = 4,
+    cost_bps: float = 10.0,
+) -> pd.DataFrame:
+    """단일 시그널을 threshold grid(기본 2.1~3.0)로 평가한다."""
+    rows: list[dict] = []
+    for th in thresholds:
+        result = run_signal_backtest(
+            signal_df=signal_df,
+            returns_df=returns_df,
+            signal_col=signal_col,
+            sp500_ret=sp500_ret,
+            max_hold_weeks=max_hold_weeks,
+            cost_bps=cost_bps,
+            abs_threshold=float(th),
+        )
+        rows.append({"signal_col": signal_col, "threshold": float(th), **result})
+    return pd.DataFrame(rows)
+
+
+def select_features_from_threshold_grid(
+    grid_df: pd.DataFrame,
+    top_k: int = 15,
+    min_trades: int = 100,
+    max_drawdown_floor: float | None = None,
+) -> pd.DataFrame:
+    """
+    threshold grid 결과에서 비용 후 성과가 좋은 feature를 고른다.
+
+    한 threshold 한 점만 좋은 feature보다 인접 threshold 안정성을 반영하기 위해
+    threshold별 net 성과의 양수 개수와 표준편차를 같이 기록한다.
+    """
+    if grid_df.empty:
+        return pd.DataFrame()
+
+    df = grid_df.copy()
+    for col in ["net_excess_return_ann", "gross_excess_return_ann", "n_trades"]:
+        if col not in df.columns:
+            df[col] = np.nan
+
+    candidates = df[
+        (df["net_excess_return_ann"] > 0)
+        & (df["gross_excess_return_ann"] > 0)
+        & (df["n_trades"].fillna(0) >= min_trades)
+    ].copy()
+    if max_drawdown_floor is not None and "max_drawdown_vs_bench" in candidates.columns:
+        candidates = candidates[candidates["max_drawdown_vs_bench"] >= max_drawdown_floor]
+
+    if candidates.empty:
+        return pd.DataFrame(columns=[
+            "signal_col", "best_threshold", "best_net_excess_return_ann",
+            "best_gross_excess_return_ann", "t_stat", "hit_rate",
+            "max_drawdown_vs_bench", "n_trades", "threshold_stability",
+            "selected", "selection_reason",
+        ])
+
+    idx = candidates.groupby("signal_col")["net_excess_return_ann"].idxmax()
+    best = candidates.loc[idx].copy()
+
+    stability = df.groupby("signal_col").agg(
+        n_positive_thresholds=("net_excess_return_ann", lambda x: int((x > 0).sum())),
+        net_std=("net_excess_return_ann", "std"),
+        net_mean=("net_excess_return_ann", "mean"),
+    ).reset_index()
+    best = best.merge(stability, on="signal_col", how="left")
+    best["threshold_stability"] = (
+        best["n_positive_thresholds"].fillna(0).astype(int).astype(str)
+        + "_positive/std="
+        + best["net_std"].fillna(0.0).map(lambda x: f"{x:.4f}")
+    )
+    best["selected"] = True
+    best["selection_reason"] = "positive net/gross in threshold grid"
+
+    best = best.sort_values(
+        ["net_excess_return_ann", "n_positive_thresholds", "t_stat"],
+        ascending=[False, False, False],
+    ).head(top_k)
+
+    rename = {
+        "threshold": "best_threshold",
+        "net_excess_return_ann": "best_net_excess_return_ann",
+        "gross_excess_return_ann": "best_gross_excess_return_ann",
+    }
+    cols = [
+        "signal_col", "threshold", "net_excess_return_ann",
+        "gross_excess_return_ann", "t_stat", "hit_rate",
+        "max_drawdown_vs_bench", "n_trades", "threshold_stability",
+        "selected", "selection_reason",
+    ]
+    return best[[c for c in cols if c in best.columns]].rename(columns=rename).reset_index(drop=True)
 
 
 def validate_all_signals(
@@ -281,7 +560,7 @@ def validate_all_signals(
                    signal_col 이름 = dict 키.
     returns_df : [permno, date, weekly_ret].
     sp500_ret : S&P 500 주별 수익률 (pd.Series, index=date).
-    entry_pctile : 상위 분위 임계치.
+    entry_pctile : Deprecated. plan.md 기준 절대 임계값을 사용하므로 무시됨.
     max_hold_weeks : 최대 보유 주 수.
     cost_bps : 편도 거래비용 (bp).
     pcr_diagnostics : compute_pcr()에서 반환된 diagnostics dict.

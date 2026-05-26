@@ -36,7 +36,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-from configs.paths import CACHE_DIR, OUTPUT_DIR, RAW_DIR
+from configs.paths import CACHE_DIR, DATA_DIR, OUTPUT_DIR, RAW_DIR
 
 STEP_NAME = "step13_performance_report"
 
@@ -85,8 +85,8 @@ def load_ff_factors() -> pd.DataFrame:
         CACHE_DIR / "factors" / "ff3_daily.parquet",
         CACHE_DIR / "ff_factors_daily.parquet",
         OUTPUT_DIR / "ff_factors_daily.parquet",
-        _ROOT / "data" / "raw" / "ff_factors_daily.parquet",
-        _ROOT / "data" / "raw" / "factors" / "ff3_daily.parquet",
+        DATA_DIR / "raw" / "ff_factors_daily.parquet",
+        DATA_DIR / "raw" / "factors" / "ff3_daily.parquet",
     ]:
         if p.exists():
             df = pd.read_parquet(p)

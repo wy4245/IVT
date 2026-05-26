@@ -27,7 +27,7 @@ from typing import Optional
 
 import pandas as pd
 
-from configs.paths import RAW_DIR, CACHE_DIR, PROJECT_DIR
+from configs.paths import RAW_DIR, CACHE_DIR, PROJECT_DIR, REFERENCE_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -620,7 +620,7 @@ class WRDSFetcher:
 
     @property
     def reference_dir(self) -> Path:
-        return PROJECT_DIR / "data" / "reference"
+        return REFERENCE_DIR
 
     def fetch_sp500_membership(self, force: bool = False) -> Path:
         """
